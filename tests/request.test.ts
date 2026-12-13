@@ -535,6 +535,23 @@ describe("errors", () => {
     await expect(attempt).rejects.toBeInstanceOf(StartPlanAuthError);
   });
 
+  it("rewrites a business rejection in a 200 envelope as one non-retryable API error", async () => {
+    const envelope = ok(JSON.stringify({ code: 3012, msg: "Unsupported client. Please use the official ZCode client." }),
+      { "content-type": "application/json; charset=utf-8" });
+    const { response } = await dispatch([envelope], captchaStub());
+    expect(response.status).toBe(400);
+    const body = (await response.json()) as { error: { type: string; message: string } };
+    expect(body.error.type).toBe("invalid_request_error");
+    expect(body.error.message).toMatch(/3012.*Unsupported client/);
+  });
+
+  it("explains an empty 200 envelope instead of a stream-decode retry storm", async () => {
+    const envelope = ok(JSON.stringify({ code: 0, msg: "" }), { "content-type": "application/json" });
+    const { response } = await dispatch([envelope], captchaStub());
+    const body = (await response.json()) as { error: { message: string } };
+    expect(body.error.message).toMatch(/code 0\): gateway returned an empty response/);
+  });
+
   it("returns non-401 upstream errors verbatim for OMP to surface", async () => {
     const { response } = await dispatch(
       [new Response('{"code":3012,"msg":"blocked"}', { status: 405 })],

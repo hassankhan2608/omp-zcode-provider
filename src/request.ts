@@ -387,6 +387,35 @@ export async function dispatchStartPlanRequest(
 
   // An accepted request clears the account's captcha health. A `200` that still
   // carries the challenge header is a rejection, not an acceptance.
-  if (response.ok && !captchaChallenge(response)) state.captchaFailures = 0;
+  if (response.ok && !captchaChallenge(response)) {
+    const contentType = response.headers.get("content-type") ?? "";
+    if (!contentType.includes("text/event-stream")) {
+      let envelope: { code?: unknown; msg?: unknown } | undefined;
+      try {
+        envelope = JSON.parse(await response.clone().text()) as typeof envelope;
+      } catch {
+        // A non-JSON 200 body is not a business envelope; let the transport decide.
+      }
+      if (typeof envelope?.code === "number") {
+        const detail = typeof envelope.msg === "string" && envelope.msg.trim()
+          ? envelope.msg.trim()
+          : "gateway returned an empty response (client rejected as unsupported)";
+        const message = `ZCode gateway rejected the request (code ${envelope.code}): ${detail}`;
+        // Hand the transport a non-retryable API error. Throwing instead looks
+        // like a connect failure to OMP, which retries a 200 it cannot decode
+        // ten times before giving up.
+        try {
+          await response.body?.cancel();
+        } catch {
+          // A body that cannot be cancelled is already finished.
+        }
+        return new Response(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message } }), {
+          status: 400,
+          headers: { "content-type": "application/json" },
+        });
+      }
+    }
+    state.captchaFailures = 0;
+  }
   return response;
 }
