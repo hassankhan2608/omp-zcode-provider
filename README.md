@@ -18,8 +18,15 @@ implementation in this extension.
 omp install github:hassankhan2608/omp-zcode-provider
 ```
 
+Requires OMP 19.6 or newer within the 19.x series. The provider reads the
+[official ZCode catalog](https://github.com/zai-org/ZCode/blob/main/config/provider/zcode-builtin.json)
+through the public client configuration, with support for older inline catalogs.
+Only Start Plan models are selected. `/usage` shows account entitlements;
+a listed model does not guarantee an active quota. Concurrent refreshes share
+a request and failed refreshes preserve the last working catalog.
+
 OMP's Git PluginManager installs the package dependencies and validates
-`src/extension.ts` before activation. Do not use a local filesystem path as a
+`src/zcode-extension.ts` before activation. Do not use a local filesystem path as a
 clean-device installation method: local paths are development links and do
 not install the linked package's dependencies.
 
@@ -45,7 +52,7 @@ therefore the only working contract today.
 
 | Area | File | Note |
 | --- | --- | --- |
-| Provider registration, commands, session wiring | `src/extension.ts` | The only file that touches `ExtensionAPI`. Everything else is plain functions so it can be unit-tested without a session. |
+| Provider registration, commands, session wiring | `src/zcode-extension.ts` | The only file that touches `ExtensionAPI`. Everything else is plain functions so it can be unit-tested without a session. |
 | Request path | `src/request.ts` | Start Plan URL, auth/identity headers, captcha retry, incomplete-stream detection. |
 | Identity | `src/identity-context.ts`, `src/account-state.ts` | Per-account device id, cookies, captcha health. Isolated per account so one account's state can never leak into another's. |
 | Credentials / OAuth | `src/oauth.ts`, `src/credential.ts` | Uses OMP's native OAuth credential APIs. Never writes OMP's SQLite directly. |
@@ -122,7 +129,7 @@ Two guards exist because the naive version storms the ZCode gateway:
 ## Commands
 
 ```bash
-bun test             # 383 tests, no network except the marked live checks
+bun test             # offline unit tests
 bun run typecheck    # tsc --noEmit
 bun run parity       # vendored-file drift check
 bun run lint         # typed ESLint; currently zero findings, keep it that way

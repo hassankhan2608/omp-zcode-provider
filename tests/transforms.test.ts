@@ -59,7 +59,14 @@ describe("start-plan system blocks", () => {
   });
 });
 
-describe("GLM-5.3 reasoning", () => {
+describe("GLM-5.3 and GLM-5.4 reasoning", () => {
+  it("pairs effort and budget for 5.4 variants without matching later minor versions", () => {
+    const request = { messages: [], thinking: { type: "enabled", budget_tokens: 16_000 } };
+    for (const model of ["GLM-5.4", "glm-5.4-flash"]) {
+      expect(apply({ ...request, model }).output_config).toEqual({ effort: "high" });
+    }
+    expect(apply({ ...request, model: "GLM-5.40" }).output_config).toBeUndefined();
+  });
   it("rewrites disabled thinking to enabled with a fitted budget and low effort", () => {
     const out = apply({ model: "GLM-5.3", max_tokens: 64_000, thinking: { type: "disabled" }, messages: [] });
     expect(out.thinking).toEqual({ type: "enabled", budget_tokens: GLM53_THINKING_BUDGETS.low });

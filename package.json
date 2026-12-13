@@ -3,11 +3,13 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "files": ["src", "README.md"],
+  "files": ["src", "dist", "README.md"],
   "omp": {
-    "extensions": ["./src/extension.ts"]
+    "extensions": ["./src/zcode-extension.ts"]
   },
   "scripts": {
+    "build:worker": "bun build src/captcha-worker.ts --target=bun --format=esm --outfile dist/captcha-worker.js",
+    "pretest": "bun run build:worker",
     "test": "bun test",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
@@ -15,13 +17,13 @@
     "install-smoke": "bun run install-smoke.ts"
   },
   "dependencies": {
-    "happy-dom": "20.11.6",
-    "undici": "^8.10.0"
+    "happy-dom": "21.0.4",
+    "undici": "^8.14.1"
   },
   "peerDependencies": {
-    "@oh-my-pi/pi-ai": "^18.1.10",
-    "@oh-my-pi/pi-catalog": "^18.1.10",
-    "@oh-my-pi/pi-coding-agent": "^18.1.10"
+    "@oh-my-pi/pi-ai": "^19.6.0",
+    "@oh-my-pi/pi-catalog": "^19.6.0",
+    "@oh-my-pi/pi-coding-agent": "^19.6.0"
   },
   "peerDependenciesMeta": {
     "@oh-my-pi/pi-ai": { "optional": true },
@@ -29,12 +31,12 @@
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "@oh-my-pi/pi-ai": "^18.1.10",
-    "@oh-my-pi/pi-catalog": "^18.1.10",
-    "@oh-my-pi/pi-coding-agent": "^18.1.10",
-    "@types/bun": "1.4.1",
-    "eslint": "^10.10.0",
-    "typescript": "5.9.3",
-    "typescript-eslint": "^8.69.0"
+    "@oh-my-pi/pi-ai": "^19.6.0",
+    "@oh-my-pi/pi-catalog": "^19.6.0",
+    "@oh-my-pi/pi-coding-agent": "^19.6.0",
+    "@types/bun": "1.4.5",
+    "eslint": "^10.17.0",
+    "typescript": "6.0.3",
+    "typescript-eslint": "^8.75.0"
   }
 }

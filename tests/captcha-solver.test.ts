@@ -15,7 +15,8 @@
  * deterministically.
  */
 import { describe, expect, it } from "bun:test";
-import { createCaptchaSolver, type SolverWorker } from "../src/captcha-solver.js";
+import { existsSync } from "node:fs";
+import { captchaWorkerUrl, createCaptchaSolver, type SolverWorker } from "../src/captcha-solver.js";
 
 interface FakeWorker extends SolverWorker {
   sent: Array<{ id: string; scene: string; region: string; prefix: string }>;
@@ -166,6 +167,14 @@ describe("createCaptchaSolver", () => {
     const sent = h.workers[0].sent[0];
     h.workers[0].emit("message", { id: sent.id, ok: true, token: "token" });
     expect(await attempt).toBe("token");
+  });
+});
+
+describe("worker entry", () => {
+  it("spawns the self-contained bundle so no package is resolved at runtime", () => {
+    const url = captchaWorkerUrl();
+    expect(url.pathname.endsWith("/dist/captcha-worker.js")).toBe(true);
+    expect(existsSync(url)).toBe(true);
   });
 });
 

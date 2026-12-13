@@ -1,20 +1,15 @@
 /**
  * Start Plan model discovery.
  *
- * The catalog is whatever the live ZCode client-config endpoint returns:
- * `GET https://zcode.z.ai/api/v1/client/configs` → `data.builtinModels` for
- * model metadata and `data.configs.startPlanPreview.entitlements` for the set
- * of models the Start Plan actually grants. This is the same endpoint
- * zcode-api reads its captcha config from (`src/proxy/captcha.ts`), so there is
- * one discovery surface rather than two.
+ * ZCode 4 returns a CDN pointer to a versioned provider catalog. Older
+ * clients receive inline builtinModels and optional preview entitlements.
  *
  * Failure policy, in order of precedence:
  *   1. A successful response with at least one model replaces the catalog.
  *   2. A successful but empty response NEVER replaces a valid catalog.
  *   3. Any failure NEVER replaces a valid catalog.
  *   4. With no catalog ever fetched, the pinned fallback below is used so the
- *      provider is always selectable. Its values are the current GLM-5.3
- *      family limits (1M context, 128K output, low/high/max effort).
+ *      provider is always selectable.
  */
 import type { ProviderModelConfig } from "@oh-my-pi/pi-coding-agent";
 import { GLM53_DEFAULT_EFFORT, GLM53_EFFORT_LEVELS, isGlm53Model } from "./reasoning.js";
@@ -52,7 +47,7 @@ interface RawClientConfigs {
   code?: unknown;
   data?: {
     builtinModels?: RawModel[] | null;
-    configs?: { startPlanPreview?: RawStartPlanPreview | null } | null;
+    configs?: { startPlanPreview?: RawStartPlanPreview | null; builtin_provider_config_json?: unknown } | null;
   } | null;
 }
 
@@ -63,37 +58,23 @@ interface RawClientConfigs {
 const FREE: ProviderModelConfig["cost"] = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 
 /**
- * Pinned catalog used only before the first successful discovery.
- *
- * These are the live GLM-5.3-family values returned by the current client
- * config: 1,000,000-token context, 128,000-token completion ceiling, three
- * effort levels defaulting to `max`, vision on Flash only.
+ * Official ZCode revision 52. Keep model membership separate from account
+ * balance: a model being listed does not grant quota.
  */
 export const FALLBACK_MODELS: readonly ProviderModelConfig[] = [
-  {
-    id: "GLM-5.3",
-    name: "GLM-5.3",
-    reasoning: true,
-    thinking: glm53Thinking(),
-    input: ["text"],
-    cost: FREE,
-    contextWindow: 1_000_000,
-    maxTokens: 128_000,
-  },
-  {
-    id: "GLM-5.3-Flash",
-    name: "GLM-5.3-Flash",
-    reasoning: true,
-    thinking: glm53Thinking(),
-    input: ["text", "image"],
-    cost: FREE,
-    contextWindow: 1_000_000,
-    maxTokens: 128_000,
-  },
+  { id: "GLM-5.4", name: "GLM-5.4", reasoning: true, thinking: glm53Thinking(),
+    input: ["text", "image"], cost: FREE, contextWindow: 500_000, maxTokens: 128_000 },
+  { id: "GLM-5.3-Flash", name: "GLM-5.3-Flash", reasoning: true, thinking: glm53Thinking(),
+    input: ["text", "image"], cost: FREE, contextWindow: 1_000_000, maxTokens: 128_000 },
+  { id: "GLM-5.2", name: "GLM-5.2", reasoning: true,
+    thinking: { mode: "budget", efforts: ["high", "max"] } as ProviderModelConfig["thinking"],
+    input: ["text"], cost: FREE, contextWindow: 1_000_000, maxTokens: 128_000 },
+  { id: "GLM-5-Turbo", name: "GLM-5-Turbo", reasoning: true,
+    input: ["text"], cost: FREE, contextWindow: 200_000, maxTokens: 64_000 },
 ];
 
 /**
- * The GLM-5.3 effort ladder as OMP thinking metadata.
+ * The GLM-5.3/5.4 effort ladder as OMP thinking metadata.
  *
  * `mode: "budget"` is deliberate: OMP emits `thinking.budget_tokens`, and
  * `transforms.ts` converts that budget into the pair ZCode's gateway actually
@@ -171,8 +152,9 @@ function toProviderModel(raw: RawModel): ProviderModelConfig | null {
  */
 function entitledModelNames(preview: RawStartPlanPreview | null | undefined): Set<string> {
   const names = new Set<string>();
-  for (const entitlement of preview?.entitlements ?? []) {
-    const name = trimmed(entitlement.showName) ?? trimmed(entitlement.show_name);
+  if (!Array.isArray(preview?.entitlements)) return names;
+  for (const entitlement of preview.entitlements) {
+    const name = trimmed(entitlement?.showName) ?? trimmed(entitlement?.show_name);
     if (name) names.add(name.toLowerCase());
   }
   return names;
@@ -185,10 +167,12 @@ interface CatalogCache {
 }
 
 let cache: CatalogCache | null = null;
+let pending: { fetchImpl: typeof fetch; version: string; result: Promise<readonly ProviderModelConfig[]> } | undefined;
 
 /** Discard the cached catalog. Test seam. */
 export function resetModelCatalog(): void {
   cache = null;
+  pending = undefined;
 }
 
 /**
@@ -221,6 +205,8 @@ export function canonicalModelId(raw: string): string {
   for (const model of cache?.models ?? FALLBACK_MODELS) {
     if (model.id.toLowerCase() === needle) return model.id;
   }
+  // Billing can still include expired buckets for the previous flagship.
+  if (needle === "glm-5.3") return "GLM-5.3";
   return raw;
 }
 
@@ -229,6 +215,63 @@ export interface DiscoverOptions {
   now?: () => number;
   appVersion?: string;
   signal?: AbortSignal;
+}
+
+interface BuiltinCatalog {
+  schemaVersion: number;
+  config?: {
+    providerConfigRules?: { providerRules?: { providerId: string; config?: { builtinModelIds?: string[] } }[] };
+    modelConfigRules?: {
+      builtinProviderModelRules?: { providerId: string; modelId: string; config?: { enabled?: boolean } }[];
+      modelRules?: { modelMatch: string; config?: {
+        properties?: { contextWindow?: number; inputFormat?: { supportsImage?: boolean } };
+        optionSpecs?: { maxOutputTokens?: { max?: number }; reasoningLevel?: { values?: string[] } };
+      } }[];
+    };
+  };
+}
+
+function parseBuiltinCatalog(payload: BuiltinCatalog): ProviderModelConfig[] | null {
+  if (payload.schemaVersion !== 1) return null;
+  const provider = "account:zai-start-plan";
+  const ids = payload.config?.providerConfigRules?.providerRules?.find(row => row.providerId === provider)?.config?.builtinModelIds;
+  const rules = payload.config?.modelConfigRules;
+  if (!Array.isArray(ids) || !Array.isArray(rules?.modelRules)) return null;
+  const models: ProviderModelConfig[] = [];
+  for (const id of new Set(ids)) {
+    if (typeof id !== "string" || !/^glm-[\w.-]+$/i.test(id)) continue;
+    if (rules.builtinProviderModelRules?.some(row => row.providerId === provider && row.modelId === id && row.config?.enabled === false)) continue;
+    const name = id.toLowerCase();
+    let contextWindow: number | undefined;
+    let maxTokens: number | undefined;
+    let vision: boolean | undefined;
+    let levels: string[] | undefined;
+    for (const { modelMatch, config } of rules.modelRules) {
+      // Apply the generic GLM defaults and ordered literal overrides. Never
+      // execute a downloaded regular expression inside the OMP process.
+      if (modelMatch !== "(?:.*/)?glm[^/]*") {
+        const match = /^\.\*(glm-(?:[\w-]|\\\.)+)(\.\*)?$/i.exec(modelMatch);
+        if (!match) continue;
+        const suffix = match[1].toLowerCase().replaceAll("\\.", ".");
+        if (!(match[2] ? name.includes(suffix) : name.endsWith(suffix))) continue;
+      }
+      contextWindow = positiveInt(config?.properties?.contextWindow) ?? contextWindow;
+      maxTokens = positiveInt(config?.optionSpecs?.maxOutputTokens?.max) ?? maxTokens;
+      vision = config?.properties?.inputFormat?.supportsImage ?? vision;
+      levels = config?.optionSpecs?.reasoningLevel?.values ?? levels;
+    }
+    if (!contextWindow || !maxTokens) continue;
+    const model: ProviderModelConfig = {
+      id, name: id, contextWindow, maxTokens, input: vision ? ["text", "image"] : ["text"],
+      cost: FREE, reasoning: Boolean(levels?.length),
+    };
+    const efforts = levels?.filter(level => ["minimal", "low", "medium", "high", "xhigh", "max"].includes(level));
+    if (efforts?.length) {
+      model.thinking = isGlm53Model(id) ? glm53Thinking() : { mode: "budget", efforts } as ProviderModelConfig["thinking"];
+    }
+    models.push(model);
+  }
+  return models.length ? models : null;
 }
 
 /**
@@ -251,19 +294,31 @@ export async function fetchStartPlanCatalog(
 
   let payload: RawClientConfigs;
   try {
-    const response = await fetchImpl(url, {
-      headers: { accept: "application/json" },
-      signal: options.signal ?? AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    });
+    const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+    const init: RequestInit = {
+      headers: { accept: "application/json" }, redirect: "error", credentials: "omit",
+      signal: options.signal ? AbortSignal.any([options.signal, timeout]) : timeout,
+    };
+    const response = await fetchImpl(url, init);
     if (!response.ok) return null;
     payload = (await response.json()) as RawClientConfigs;
+    if (payload?.code !== 0) return null;
+    const pointer = payload.data?.configs?.builtin_provider_config_json;
+    if (typeof pointer === "string" && !payload.data?.builtinModels?.length) {
+      const asset = new URL(pointer);
+      if (asset.origin !== "https://cdn-zcode.z.ai" || asset.username || asset.password ||
+          !asset.pathname.startsWith("/zcode/assets/") || !asset.pathname.endsWith(".json")) return null;
+      const catalog = await fetchImpl(asset.href, init);
+      return catalog.ok ? parseBuiltinCatalog(await catalog.json() as BuiltinCatalog) : null;
+    }
   } catch {
     return null;
   }
-  if (payload.code !== 0) return null;
+  if (!Array.isArray(payload.data?.builtinModels)) return null;
 
   const parsed: ProviderModelConfig[] = [];
-  for (const raw of payload.data?.builtinModels ?? []) {
+  for (const raw of payload.data.builtinModels) {
+    if (!raw) continue;
     const model = toProviderModel(raw);
     if (model) parsed.push(model);
   }
@@ -290,10 +345,20 @@ export async function resolveStartPlanModels(
   const at = now();
   if (cache && at - cache.fetchedAt < CATALOG_TTL_MS) return cache.models;
 
-  const fresh = await fetchStartPlanCatalog(options);
-  if (fresh) {
-    cache = { models: fresh, fetchedAt: at };
-    return fresh;
+  // A cancellable caller must not cancel unrelated catalog consumers.
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const version = options.appVersion ?? ZCODE_APP_VERSION;
+  if (!options.signal && pending?.fetchImpl === fetchImpl && pending.version === version) return pending.result;
+  const result = fetchStartPlanCatalog(options).then(fresh => {
+    if (fresh && !options.signal?.aborted && (options.signal || pending?.result === result)) {
+      cache = { models: fresh, fetchedAt: now() };
+    }
+    return fresh ?? cache?.models ?? FALLBACK_MODELS;
+  });
+  if (!options.signal) pending = { fetchImpl, version, result };
+  try {
+    return await result;
+  } finally {
+    if (pending?.result === result) pending = undefined;
   }
-  return cache?.models ?? FALLBACK_MODELS;
 }

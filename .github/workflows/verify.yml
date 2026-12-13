@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2.2.0
         with:
-          bun-version: 1.4.0
+          bun-version: 1.4.5
       - name: Install dependencies
         run: bun install --frozen-lockfile
       - name: Unit tests
@@ -37,7 +37,7 @@ jobs:
         run: bun run parity
       - name: Install OMP CLI
         if: github.event_name == 'push'
-        run: bun add --global @oh-my-pi/pi-coding-agent@18.1.10
+        run: bun add --global @oh-my-pi/pi-coding-agent@19.6.0
       - name: Clean-device exact-SHA install
         if: github.event_name == 'push'
         run: bun run install-smoke.ts "github:${{ github.repository }}#${{ github.sha }}"

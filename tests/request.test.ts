@@ -301,6 +301,34 @@ describe("captcha", () => {
     expect(response.status).toBe(200);
   });
 
+  it("gives up on a stalled first token and lets the gateway answer", async () => {
+    process.env.ZCODE_CAPTCHA_ACQUIRE_TIMEOUT_MS = "25";
+    try {
+      const captcha = captchaStub({ getCaptchaToken: () => new Promise(() => {}) });
+      const { calls, response } = await dispatch([ok()], captcha);
+      expect(calls[0].headers.get("x-aliyun-captcha-verify-param")).toBeNull();
+      expect(response.status).toBe(200);
+    } finally {
+      delete process.env.ZCODE_CAPTCHA_ACQUIRE_TIMEOUT_MS;
+    }
+  });
+
+  it("fails fast instead of hanging when the demanded token never arrives", async () => {
+    process.env.ZCODE_CAPTCHA_RETRY_TIMEOUT_MS = "25";
+    try {
+      let issued = 0;
+      const captcha = captchaStub({
+        // The first token arrives; only the token the gateway demanded stalls.
+        getCaptchaToken: () => (++issued === 1
+          ? Promise.resolve({ verifyParam: "param-1", region: "sgp" })
+          : new Promise(() => {})),
+      });
+      await expect(dispatch([challenged(), ok()], captcha)).rejects.toThrow(/did not produce one within 25ms/);
+    } finally {
+      delete process.env.ZCODE_CAPTCHA_RETRY_TIMEOUT_MS;
+    }
+  });
+
   it("fails the request when the retry solve fails, as zcode-api does", async () => {
     let first = true;
     const captcha = captchaStub({

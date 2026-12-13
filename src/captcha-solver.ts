@@ -21,12 +21,26 @@
  * not change their names or signatures without checking `bun run parity`.
  */
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { Worker } from "node:worker_threads";
 
 const BACKEND = process.env.ZCODE_CAPTCHA_BACKEND?.trim().toLowerCase() || "happy";
 const SOLVE_TIMEOUT_MS = Number(process.env.ZCODE_CAPTCHA_SOLVE_TIMEOUT_MS || 90_000);
 const DEFAULT_CONCURRENCY = Number(process.env.CAPTCHA_DAEMON_CONCURRENCY || 4);
-const WORKER_URL = new URL("./captcha-worker.ts", import.meta.url);
+/**
+ * Upstream ships `captcha-happy.ts` inside a single-file release binary, so the
+ * sandbox never resolves a package at runtime. OMP loads the plugin in place,
+ * where a tree installed without `node_modules` makes the worker's
+ * `import "happy-dom"` fail. `dist/captcha-worker.js` is that same pre-bundled
+ * shape (`bun run build:worker`); the TypeScript source stays the dev fallback.
+ */
+const BUNDLED_WORKER_URL = new URL("../dist/captcha-worker.js", import.meta.url);
+const SOURCE_WORKER_URL = new URL("./captcha-worker.ts", import.meta.url);
+
+/** Prefer the self-contained bundle; fall back to source in a dev checkout. */
+export function captchaWorkerUrl(): URL {
+  return existsSync(BUNDLED_WORKER_URL) ? BUNDLED_WORKER_URL : SOURCE_WORKER_URL;
+}
 
 interface SolveResponse {
   id: string;
@@ -249,7 +263,7 @@ export function setCaptchaDiagnosticSink(sink: (message: string) => void): void 
 
 /** Process-wide instance used by the vendored captcha pool. */
 const solver = createCaptchaSolver({
-  spawn: () => new Worker(WORKER_URL) as unknown as SolverWorker,
+  spawn: () => new Worker(captchaWorkerUrl()) as unknown as SolverWorker,
   timeoutMs: SOLVE_TIMEOUT_MS,
   startTimer: (callback, ms) => setTimeout(callback, ms),
   clearTimer: (handle) => clearTimeout(handle as NodeJS.Timeout),

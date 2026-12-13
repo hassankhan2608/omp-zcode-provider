@@ -6,7 +6,7 @@
  */
 import { afterAll, beforeEach, describe, expect, it } from "bun:test";
 import type { ExtensionAPI, ProviderConfig } from "@oh-my-pi/pi-coding-agent";
-import { createExtension, ZCODE_PROVIDER_ID } from "../src/extension.js";
+import { createExtension, ZCODE_PROVIDER_ID } from "../src/zcode-extension.js";
 import { FALLBACK_MODELS } from "../src/models.js";
 import { resetAccountState } from "../src/account-state.js";
 import { asFetch, type FetchHandler } from "./fetch-stub.js";
@@ -79,7 +79,7 @@ interface StoredRow {
 }
 
 function authStorageWith(rows: StoredRow[]) {
-  return { listStoredCredentials: (provider: string) => (provider === ZCODE_PROVIDER_ID ? rows : []) };
+  return { credentials: { list: (provider: string) => (provider === ZCODE_PROVIDER_ID ? rows : []) } };
 }
 
 interface UiSpy {

@@ -149,6 +149,21 @@ describe("Z.AI CLI login flow", () => {
     });
   });
 
+  it("honors Retry-After, retries transient statuses and stops on invalid_flow", async () => {
+    const statuses = [408, 429, 503, 400];
+    const pauses: number[] = [];
+    const { fetchImpl } = stubFetch(call => {
+      if (call.url.endsWith("/init")) return envelope({ flow_id: "f", authorize_url: "u", expires_at: 9e9, poll_interval_sec: 1 });
+      const status = statuses.shift();
+      return new Response(JSON.stringify({ code: 3004, msg: "invalid_flow" }), {
+        status, headers: status === 429 ? { "retry-after": "3" } : {},
+      });
+    });
+    const flow = new ZaiCliLoginFlow(fetchImpl, async ms => { pauses.push(ms); });
+    await expect(flow.complete(await flow.start())).rejects.toThrow(/status=400 code=3004 msg=invalid_flow/);
+    expect(pauses).toEqual([1000, 3000, 1000]);
+  });
+
   it("fails when a ready poll carries no plan token", async () => {
     const { fetchImpl } = stubFetch((call) =>
       call.url.endsWith("/oauth/cli/init")
@@ -209,6 +224,9 @@ describe("Z.AI CLI login flow", () => {
 });
 
 describe("Bigmodel auth-code flow", () => {
+  it("rejects a callback wait when already cancelled", async () => {
+    await expect(new BigmodelLoginFlow().waitForCallback(1000, AbortSignal.abort())).rejects.toThrow(/cancelled/);
+  });
   it("serves a loopback callback and authorizes with appId/redirect/state", async () => {
     const flow = new BigmodelLoginFlow();
     try {

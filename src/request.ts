@@ -88,6 +88,46 @@ export class StartPlanAuthError extends Error {
   }
 }
 
+/**
+ * Bound a captcha wait so a stalled solver cannot hold a model turn open.
+ *
+ * Upstream's pool budgets ~25s of racing plus a 10s grace before it gives up,
+ * which is fine for a shared proxy but leaves an interactive turn looking hung.
+ * The gateway remains the authority: after the budget the request goes out
+ * unsigned and any real requirement comes back as a `3007` challenge.
+ */
+function withinDeadline<T>(
+  work: Promise<T>,
+  ms: number,
+  label: string,
+  signal?: AbortSignal | null,
+): Promise<T> {
+  if (!(ms > 0)) return work;
+  signal?.throwIfAborted();
+  const { promise, resolve, reject } = Promise.withResolvers<T>();
+  const finish = (settle: () => void): void => {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
+    settle();
+  };
+  const onAbort = (): void => finish(() => reject(new Error(`${label} cancelled`)));
+  const timer = setTimeout(() => finish(() => reject(new Error(`${label} gave up after ${ms}ms`))), ms);
+  timer.unref?.();
+  signal?.addEventListener("abort", onAbort, { once: true });
+  work.then(
+    (value) => finish(() => resolve(value)),
+    (error: unknown) => finish(() => reject(error)),
+  );
+  return promise;
+}
+
+/** Client-facing budget for the first token; 0 disables the bound. */
+const CAPTCHA_ACQUIRE_TIMEOUT_MS = () =>
+  Number(process.env.ZCODE_CAPTCHA_ACQUIRE_TIMEOUT_MS ?? 12_000);
+/** A retry happens only after the gateway demanded captcha, so it may wait longer. */
+const CAPTCHA_RETRY_TIMEOUT_MS = () =>
+  Number(process.env.ZCODE_CAPTCHA_RETRY_TIMEOUT_MS ?? 20_000);
+
 /** Detect an explicit captcha challenge (zcode-api `detectCaptchaChallenge`). */
 function captchaChallenge(response: Response): boolean {
   const value = response.headers.get(CAPTCHA_PARAM_HEADER);
@@ -112,11 +152,44 @@ function captchaChallenge(response: Response): boolean {
 async function acquireCaptcha(
   captcha: CaptchaModule,
   appVersion: string,
+  signal?: AbortSignal | null,
 ): Promise<{ verifyParam: string; region: string } | null> {
+  if (signal?.aborted) return null;
   try {
-    return await captcha.getCaptchaToken(appVersion);
+    return await withinDeadline(
+      captcha.getCaptchaToken(appVersion),
+      CAPTCHA_ACQUIRE_TIMEOUT_MS(),
+      "ZCode captcha acquisition",
+      signal,
+    );
   } catch {
     return null;
+  }
+}
+
+/**
+ * Acquire the token the gateway just demanded. A miss here is fatal — an
+ * unsigned retry could only be rejected again — so the error names the budget
+ * instead of leaving the turn spinning.
+ */
+async function requireCaptcha(
+  captcha: CaptchaModule,
+  appVersion: string,
+  signal?: AbortSignal | null,
+): Promise<{ verifyParam: string; region: string }> {
+  try {
+    return await withinDeadline(
+      captcha.getCaptchaToken(appVersion),
+      CAPTCHA_RETRY_TIMEOUT_MS(),
+      "ZCode captcha retry",
+      signal,
+    );
+  } catch (error) {
+    throw new Error(
+      `ZCode required a captcha token and the solver did not produce one within ` +
+        `${CAPTCHA_RETRY_TIMEOUT_MS()}ms: ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error },
+    );
   }
 }
 
@@ -232,7 +305,7 @@ export async function dispatchStartPlanRequest(
   // solve costs seconds of CPU and burns a single-use token that the next real
   // request would have used.
   if (source.signal?.aborted) throw new Error("Client aborted before upstream connect.");
-  const initialCaptcha = await acquireCaptcha(captcha, appVersion);
+  const initialCaptcha = await acquireCaptcha(captcha, appVersion, source.signal);
   let response: Response | undefined;
   for (let attempt = 1; ; attempt++) {
     if (source.signal?.aborted) throw new Error("Client aborted before upstream connect.");
@@ -304,7 +377,7 @@ export async function dispatchStartPlanRequest(
       // A body that cannot be cancelled is already finished.
     }
     captcha.urgentCaptcha();
-    response = await send(await captcha.getCaptchaToken(appVersion));
+    response = await send(await requireCaptcha(captcha, appVersion, source.signal));
 
     if (response.status === 401) {
       state.lastAuthFailureAt = Date.now();

@@ -5,7 +5,8 @@
 import { describe, expect, it } from "bun:test";
 import type { ExtensionAPI, ProviderConfig, ProviderModelConfig } from "@oh-my-pi/pi-coding-agent";
 import type { AuthStorage } from "@oh-my-pi/pi-ai";
-import { createExtension, storedEmailLookup, ZCODE_API_ID, ZCODE_PROVIDER_ID } from "../src/extension.js";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { createExtension, storedEmailLookup, ZCODE_API_ID, ZCODE_PROVIDER_ID } from "../src/zcode-extension.js";
 import { FALLBACK_MODELS } from "../src/models.js";
 import { zcodeUsageProvider } from "../src/usage.js";
 import { asFetch } from "./fetch-stub.js";
@@ -69,7 +70,7 @@ describe("registration", () => {
 
   it("exposes the discovered catalog and a dynamic refresher", async () => {
     const { config } = await register();
-    expect(config.models!.map((model) => model.id)).toEqual(["GLM-5.3", "GLM-5.3-Flash"]);
+    expect(FALLBACK_MODELS).toEqual(config.models!);
     expect(typeof config.fetchDynamicModels).toBe("function");
   });
 
@@ -83,7 +84,7 @@ describe("registration", () => {
   it("never registers an empty model list", async () => {
     const { config } = await register([]);
     expect(config.models!.length).toBeGreaterThan(0);
-    expect(config.models!.map((model) => model.id)).toEqual(["GLM-5.3", "GLM-5.3-Flash"]);
+    expect(FALLBACK_MODELS).toEqual(config.models!);
   });
 
   it("sends no static API key: the credential comes from OAuth", async () => {
@@ -131,9 +132,10 @@ describe("streamSimple transport", () => {
 
   it("materializes anthropic compat instead of inheriting the custom api's", async () => {
     const { registrations, pi } = fakePi();
-    let requested = false;
-    const fetchImpl = asFetch(async () => {
-      requested = true;
+    let sent: unknown;
+    const fetchImpl = asFetch(async (_input, init) => {
+      if (typeof init?.body !== "string") throw new Error("Expected serialized JSON");
+      sent = JSON.parse(init.body);
       return new Response('{"type":"error","error":{"message":"stub"}}', {
         status: 400,
         headers: { "content-type": "application/json" },
@@ -162,7 +164,7 @@ describe("streamSimple transport", () => {
 
     // Must not throw synchronously: the crash was a TypeError raised while
     // building the request, before any network call.
-    const stream = streamSimple(CUSTOM_API_MODEL, context, { apiKey: PLAN_JWT });
+    const stream = streamSimple(CUSTOM_API_MODEL, context, { apiKey: PLAN_JWT, reasoning: Effort.High, maxTokens: 4096 });
     expect(stream).toBeDefined();
 
     // Drain so the transport actually builds and dispatches the request.
@@ -173,7 +175,11 @@ describe("streamSimple transport", () => {
     } catch {
       // An upstream error is expected; a compat TypeError would surface above.
     }
-    expect(requested).toBe(true);
+    expect(sent).toMatchObject({
+      max_tokens: 20_096,
+      thinking: { type: "enabled", budget_tokens: 16_000 },
+      output_config: { effort: "high" },
+    });
   });
 });
 
@@ -192,7 +198,7 @@ describe("installed-credential labelling", () => {
     credential: { type: "oauth", access: "jwt", refresh: "", expires: 0, accountId, orgId, ...(email ? { email } : {}) },
   });
 
-  const storage = (rows: StoredRow[]): AuthStorage => ({ listStoredCredentials: () => rows }) as unknown as AuthStorage;
+  const storage = (rows: StoredRow[]): AuthStorage => ({ credentials: { list: () => rows } }) as unknown as AuthStorage;
 
   it("resolves the email of the stored account with that user id and family", () => {
     const lookup = storedEmailLookup(storage([row("u-live", "a@b.dev", "zai"), row("u-other", "c@d.dev", "zai")]));

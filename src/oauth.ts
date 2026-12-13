@@ -35,6 +35,8 @@
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { randomBytes } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
+import { parseRetryAfterMs } from "./claim.js";
 import type { OAuthCredentials, OAuthLoginCallbacks } from "@oh-my-pi/pi-ai";
 import type { ProviderConfig } from "@oh-my-pi/pi-coding-agent";
 import {
@@ -100,7 +102,11 @@ async function requestZcodeEnvelope(
   init: RequestInit,
   label: string,
 ): Promise<unknown> {
-  const response = await fetchImpl(url, init);
+  const response = await fetchImpl(url, { ...init, redirect: "error", signal: init.signal ?? AbortSignal.timeout(30_000) });
+  return readEnvelope(response, label);
+}
+
+async function readEnvelope(response: Response, label: string): Promise<unknown> {
   const text = await response.text();
   let raw: ZcodeEnvelope | null;
   try {
@@ -112,7 +118,7 @@ async function requestZcodeEnvelope(
     throw new Error(`${label}: invalid response envelope (status=${response.status})`);
   }
   if (!response.ok || raw.code !== 0) {
-    throw new Error(`${label} failed: status=${response.status} msg=${raw.msg ?? "(none)"}`);
+    throw new Error(`${label} failed: status=${response.status} code=${raw.code} msg=${raw.msg ?? "(none)"}`);
   }
   return raw.data;
 }
@@ -168,7 +174,7 @@ export class ZaiCliLoginFlow implements ZCodeLoginFlow {
   constructor(
     private readonly fetchImpl: typeof fetch = fetch,
     /** Injectable pause between polls; tests pass a no-op. */
-    private readonly sleep: (ms: number) => Promise<void> = defaultSleep,
+    private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void> = defaultSleep,
   ) {}
 
   async start(): Promise<OAuthFlowStart> {
@@ -212,18 +218,34 @@ export class ZaiCliLoginFlow implements ZCodeLoginFlow {
     const deadlineMs = Math.min(Date.now() + timeoutMs, flow.expires_at * 1000);
     const intervalMs = Math.max(1_000, flow.poll_interval_sec * 1000);
 
+    const remaining = deadlineMs - Date.now();
+    if (remaining <= 0) throw new Error("Authorization timed out. Please retry /login zcode.");
+    const timeout = AbortSignal.timeout(remaining);
+    const stop = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    const pollUrl = `${ZCODE_API_BASE}/oauth/cli/poll/${encodeURIComponent(flow.flow_id)}`;
+    const init = { method: "GET", headers: { authorization: `Bearer ${this.pollToken}` }, signal: stop, redirect: "error" } as const;
+    let pause = 0;
     for (;;) {
-      if (signal?.aborted) throw new Error("ZCode authorization was cancelled.");
-      if (Date.now() >= deadlineMs) {
-        throw new Error("Authorization timed out. Please retry /login zcode.");
+      let response: Response;
+      try {
+        stop.throwIfAborted();
+        if (pause) await this.sleep(pause, stop);
+        stop.throwIfAborted();
+        response = await this.fetchImpl(pollUrl, init);
+      } catch (error) {
+        if (signal?.aborted) throw new Error("ZCode authorization was cancelled.", { cause: error });
+        if (timeout.aborted) throw new Error("Authorization timed out. Please retry /login zcode.", { cause: error });
+        if (!(error instanceof TypeError)) throw error;
+        pause = intervalMs;
+        continue;
       }
-
-      const data = (await requestZcodeEnvelope(
-        this.fetchImpl,
-        `${ZCODE_API_BASE}/oauth/cli/poll/${encodeURIComponent(flow.flow_id)}`,
-        { method: "GET", headers: { authorization: `Bearer ${this.pollToken}` } },
-        "Z.AI login poll",
-      )) as ZaiCliPollData | null;
+      pause = intervalMs;
+      if (response.status === 408 || response.status === 429 || response.status >= 500) {
+        pause = Math.max(intervalMs, parseRetryAfterMs(response.headers.get("retry-after"), Date.now()) ?? 0);
+        await response.body?.cancel();
+        continue;
+      }
+      const data = await readEnvelope(response, "Z.AI login poll") as ZaiCliPollData | null;
 
       if (data?.status === "ready") {
         const jwt = typeof data.token === "string" ? data.token.trim() : "";
@@ -239,7 +261,6 @@ export class ZaiCliLoginFlow implements ZCodeLoginFlow {
         const status = typeof data?.status === "string" ? data.status : "(none)";
         throw new Error(`Z.AI login poll: unexpected status ${status}`);
       }
-      await this.sleep(Math.min(intervalMs, Math.max(0, deadlineMs - Date.now())));
     }
   }
 
@@ -259,7 +280,7 @@ export class BigmodelLoginFlow implements ZCodeLoginFlow {
   readonly provider: ZCodeProviderId = "bigmodel";
   private server: Server | null = null;
   private settled: CallbackResult | null = null;
-  private waiters: Array<(result: CallbackResult) => void> = [];
+  private readonly waiters = new Set<(result: CallbackResult) => void>();
 
   constructor(
     private readonly fetchImpl: typeof fetch = fetch,
@@ -325,26 +346,24 @@ export class BigmodelLoginFlow implements ZCodeLoginFlow {
 
   /** Wait for the browser redirect. Resolves with the auth code. */
   waitForCallback(timeoutMs = LOGIN_TIMEOUT_MS, signal?: AbortSignal): Promise<string> {
+    if (signal?.aborted) return Promise.reject(new Error("ZCode authorization was cancelled."));
     if (this.settled?.code) return Promise.resolve(this.settled.code);
     if (this.settled?.error) return Promise.reject(new Error(this.settled.error));
 
     const { promise, resolve, reject } = Promise.withResolvers<string>();
-    const timer = setTimeout(() => {
-      reject(new Error("Authorization timed out. Please retry /login zcode."));
-    }, timeoutMs);
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(new Error("ZCode authorization was cancelled."));
-    };
-    signal?.addEventListener("abort", onAbort, { once: true });
-    this.waiters.push((result) => {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
+    const timer = setTimeout(() => reject(new Error("Authorization timed out. Please retry /login zcode.")), timeoutMs);
+    const onAbort = () => reject(new Error("ZCode authorization was cancelled."));
+    const waiter = (result: CallbackResult) => {
       if (result.error) reject(new Error(result.error));
       else resolve(result.code);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    this.waiters.add(waiter);
+    return promise.finally(() => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      this.waiters.delete(waiter);
     });
-
-    return promise;
   }
 
   /**
@@ -409,8 +428,9 @@ export async function authorizeInBrowser(
   sleep?: (ms: number) => Promise<void>,
 ): Promise<StartPlanCredential> {
   const flow = createLoginFlow(provider, fetchImpl, sleep);
-  const started = await flow.start();
   try {
+    if (callbacks.signal?.aborted) throw new Error("ZCode authorization was cancelled.");
+    const started = await flow.start();
     callbacks.onAuth({
       url: started.authorizeUrl,
       instructions: `Authorize ZCode (${provider}) in the browser, then return here.`,
@@ -584,8 +604,6 @@ export function createZCodeOAuth(deps: OAuthDependencies = {}): NonNullable<Prov
   };
 }
 
-function defaultSleep(ms: number): Promise<void> {
-  const { promise, resolve } = Promise.withResolvers<void>();
-  setTimeout(resolve, ms);
-  return promise;
+function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return delay(ms, undefined, { signal });
 }

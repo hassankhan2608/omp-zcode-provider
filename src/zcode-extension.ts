@@ -16,7 +16,7 @@
  *   /model zcode/<model>   → discovered catalog
  *   /usage                 → `usage`
  */
-import { streamAnthropic } from "@oh-my-pi/pi-ai";
+import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { Api, AuthStorage, Context, Model, ModelSpec, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { ExtensionAPI, ExtensionCommandContext, ProviderConfig, ProviderModelConfig } from "@oh-my-pi/pi-coding-agent";
@@ -27,6 +27,7 @@ import { createZCodeOAuth, type EmailLookup } from "./oauth.js";
 import { dispatchStartPlanRequest } from "./request.js";
 import { decodeJwtPayload } from "./credential.js";
 import { cachedStartPlanModels, FALLBACK_MODELS, resolveStartPlanModels } from "./models.js";
+import { GLM53_THINKING_BUDGETS, isGlm53Model, normalizeGlm53Effort } from "./reasoning.js";
 import { STARTPLAN_ANTHROPIC_BASE, ZCODE_APP_VERSION } from "./identity-context.js";
 import { zcodeUsageProvider } from "./usage.js";
 import { ClaimPreviewError, createClaimClient, type ClaimablePlan } from "./claim.js";
@@ -116,9 +117,18 @@ export function createStreamSimple(fetchImpl?: typeof fetch, captcha?: CaptchaMo
       baseUrl: STARTPLAN_ANTHROPIC_BASE,
     } as ModelSpec<"anthropic-messages">);
 
+    // Custom streamSimple providers bypass OMP's built-in effort conversion.
+    const family = isGlm53Model(model.id);
+    const effort = normalizeGlm53Effort(options?.disableReasoning ? "low" : options?.reasoning);
+    const thinkingEnabled = family || Boolean(options?.reasoning && !options.disableReasoning);
+    const budget = thinkingEnabled ? GLM53_THINKING_BUDGETS[effort] : undefined;
+    const answerTokens = options?.maxTokens;
     return streamAnthropic(anthropicModel, context, {
       ...options,
       apiKey: jwt,
+      thinkingEnabled,
+      thinkingBudgetTokens: budget,
+      ...(budget && answerTokens ? { maxTokens: Math.min(model.maxTokens ?? Infinity, answerTokens + budget) } : {}),
       fetch: (input, init) =>
         dispatchStartPlanRequest(
           { accountId, jwt, ...(fetchImpl ? { fetchImpl } : {}), ...(captcha ? { captcha } : {}) },
@@ -164,7 +174,7 @@ export function createExtension(deps: ExtensionDependencies = defaultDependencie
 }
 
 function storedAccounts(modelRegistry: { authStorage: AuthStorage }): SchedulerAccount[] {
-  const rows = modelRegistry.authStorage.listStoredCredentials(ZCODE_PROVIDER_ID);
+  const rows = modelRegistry.authStorage.credentials.list(ZCODE_PROVIDER_ID);
   const accounts: SchedulerAccount[] = [];
   for (const row of rows) {
     const credential = row.credential;
@@ -188,7 +198,7 @@ function storedAccounts(modelRegistry: { authStorage: AuthStorage }): SchedulerA
  */
 export function storedEmailLookup(authStorage: AuthStorage): EmailLookup {
   return (userId, provider) => {
-    for (const row of authStorage.listStoredCredentials(ZCODE_PROVIDER_ID)) {
+    for (const row of authStorage.credentials.list(ZCODE_PROVIDER_ID)) {
       const credential = row.credential;
       if (row.disabledCause !== null || credential.type !== "oauth") continue;
       if (credential.accountId?.trim() !== userId) continue;

@@ -67,6 +67,37 @@ afterEach(() => {
 });
 
 describe("fetchStartPlanCatalog", () => {
+  it("follows the official CDN pointer, layers GLM rules and excludes other plans and disabled models", async () => {
+    const pointer = "https://cdn-zcode.z.ai/zcode/assets/r52.json";
+    const providerId = "account:zai-start-plan";
+    const catalog = { schemaVersion: 1, config: {
+      providerConfigRules: { providerRules: [
+        { providerId: "account:zai", config: { builtinModelIds: ["GLM-5.3"] } },
+        { providerId, config: { builtinModelIds: ["GLM-5.4", "GLM-5.3-Flash", "GLM-5.2"] } },
+      ] },
+      modelConfigRules: {
+        builtinProviderModelRules: [{ providerId, modelId: "GLM-5.2", config: { enabled: false } }],
+        modelRules: [
+          { modelMatch: "(?:.*/)?glm[^/]*", config: { properties: { contextWindow: 1_000_000, inputFormat: { supportsImage: true } },
+            optionSpecs: { maxOutputTokens: { max: 128_000 }, reasoningLevel: { values: ["low", "high", "max"] } } } },
+          { modelMatch: ".*glm-5\\.4.*", config: { properties: { contextWindow: 500_000 } } },
+        ],
+      },
+    } };
+    const fetchImpl = asFetch(async url => configResponse(url === pointer ? catalog :
+      { code: 0, data: { configs: { builtin_provider_config_json: pointer } } }));
+    const models = await fetchStartPlanCatalog({ fetchImpl });
+    expect(models?.map(m => [m.id, m.contextWindow])).toEqual([["GLM-5.4", 500_000], ["GLM-5.3-Flash", 1_000_000]]);
+    expect(models?.[0]).toMatchObject({ thinking: GLM53_THINKING });
+    expect(models?.[0].input).toEqual(["text", "image"]);
+  });
+
+  it("does not follow third-party catalog URLs", async () => {
+    const state = counted(() => ({ code: 0, data: { configs: { builtin_provider_config_json: "https://cdn-zcode.z.ai.example.org/zcode/assets/x.json" } } }));
+    expect(await fetchStartPlanCatalog(state)).toBeNull();
+    expect(state.calls).toBe(1);
+  });
+
   it("requests the client-config endpoint with app version and platform", async () => {
     let seen = "";
     const fetchImpl = asFetch(async (input) => {
@@ -192,6 +223,14 @@ describe("fetchStartPlanCatalog", () => {
 });
 
 describe("resolveStartPlanModels", () => {
+  it("coalesces concurrent discovery and retries after an empty result", async () => {
+    const state = counted(() => payload([]));
+    await Promise.all(Array.from({ length: 20 }, () => resolveStartPlanModels(state)));
+    expect(state.calls).toBe(1);
+    await resolveStartPlanModels(state);
+    expect(state.calls).toBe(2);
+  });
+
   it("serves the pinned fallback before any successful discovery", async () => {
     const fetchImpl = asFetch(async () => {
       throw new Error("offline");
@@ -257,14 +296,12 @@ describe("resolveStartPlanModels", () => {
 });
 
 describe("FALLBACK_MODELS", () => {
-  it("pins the current GLM-5.3-family reasoning and output limits", () => {
-    expect(FALLBACK_MODELS.map((model) => model.id)).toEqual(["GLM-5.3", "GLM-5.3-Flash"]);
-    for (const model of FALLBACK_MODELS) {
-      expect(model.contextWindow).toBe(1_000_000);
-      expect(model.maxTokens).toBe(128_000);
-      expect(model.reasoning).toBe(true);
-      expect(model.thinking as unknown).toEqual(GLM53_THINKING);
-    }
-    expect(FALLBACK_MODELS[1].input).toEqual(["text", "image"]);
+  it("keeps offline model limits distinct when discovery is unavailable", () => {
+    expect(FALLBACK_MODELS.find(m => m.id === "GLM-5.4")).toMatchObject({
+      contextWindow: 500_000, maxTokens: 128_000, input: ["text", "image"], thinking: GLM53_THINKING,
+    });
+    expect(FALLBACK_MODELS.find(m => m.id === "GLM-5-Turbo")).toMatchObject({
+      contextWindow: 200_000, maxTokens: 64_000, input: ["text"],
+    });
   });
 });

@@ -7,7 +7,6 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import type { UsageFetchContext, UsageFetchParams, UsageReport } from "@oh-my-pi/pi-ai";
 import { accountState, resetAccountState } from "../src/account-state.js";
-import { FALLBACK_MODELS } from "../src/models.js";
 import { resetUsageCache, zcodeUsageProvider } from "../src/usage.js";
 
 const JWT = "plan-jwt-value";
@@ -172,7 +171,6 @@ describe("report mapping", () => {
     // registered catalog casing. OMP matches `scope.modelId === model.id`
     // exactly, so a lowercase scope would detach the limit from the model.
     expect(glm53.scope.modelId).toBe("GLM-5.3");
-    expect(FALLBACK_MODELS.some((model) => model.id === glm53.scope.modelId)).toBe(true);
     expect(glm53.scope.tier).toBe("zcode-v3-start-plan-0817");
     expect(glm53.scope.windowId).toBe("daily");
   });
@@ -283,6 +281,26 @@ describe("per-account isolation", () => {
 });
 
 describe("failure policy", () => {
+  it("does not reuse a balance across brands or unidentified credentials", async () => {
+    const good = ctxFor(() => json(liveBalance())).ctx;
+    const bad = ctxFor(() => json({}, 503)).ctx;
+    const p = params();
+    p.credential.orgId = "zai";
+    await zcodeUsageProvider.fetchUsage(p, good);
+    p.credential.orgId = "bigmodel";
+    expect(await zcodeUsageProvider.fetchUsage(p, bad)).toBeNull();
+    const anon: UsageFetchParams = { provider: "zcode", credential: { type: "oauth", accessToken: JWT } };
+    await zcodeUsageProvider.fetchUsage(anon, good);
+    expect(await zcodeUsageProvider.fetchUsage(anon, bad)).toBeNull();
+  });
+
+  it("reports endpoint backoff to OMP on a rate limit", async () => {
+    const { ctx } = ctxFor(() => new Response(null, { status: 429, headers: { "retry-after": "23" } }));
+    const delays: (string | null)[] = [];
+    ctx.onRateLimit = value => { delays.push(value); };
+    await zcodeUsageProvider.fetchUsage(params(), ctx);
+    expect(delays).toEqual(["23"]);
+  });
   async function primeThenFail(failure: () => Response): Promise<UsageReport | null> {
     const { ctx: goodCtx } = ctxFor(() => json(liveBalance()));
     await zcodeUsageProvider.fetchUsage(params(), goodCtx);

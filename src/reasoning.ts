@@ -1,5 +1,5 @@
 /**
- * GLM-5.3 family reasoning-effort contract.
+ * GLM-5.3 and GLM-5.4 share the same three-level reasoning contract.
  *
  * The Anthropic upstream ignores the OpenAI `reasoning_effort` field entirely
  * for this model family — `output_config.effort` is the only channel that
@@ -73,14 +73,11 @@ export const GLM53_ANSWER_RESERVE = 1_024;
 export const GLM53_DISABLED_REPLACEMENT_EFFORT: Glm53Effort = "low";
 
 /**
- * Match the GLM-5.3 model family, including `glm-5.3-flash`, case-insensitively
- * (the upstream also accepts `GLM-5.3`). Deliberately excludes `glm-5`,
- * `glm-5.1`, and `glm-5.2` — the negative lookahead rejects a trailing digit
- * so `glm-5.30` (were it ever added) would not falsely match either.
+ * Match suffix variants but not distinct versions such as GLM-5.30 or GLM-5.40.
  */
-const GLM53_MODEL_PATTERN = /glm-5\.3(?![0-9])/i;
+const GLM53_MODEL_PATTERN = /glm-5\.[34](?![0-9])/i;
 
-/** True when `model` belongs to the GLM-5.3 family (`glm-5.3`, `glm-5.3-flash`, ...). */
+/** Models using the effort contract introduced with GLM-5.3. */
 export function isGlm53Model(model: string | undefined): boolean {
   if (!model) return false;
   return GLM53_MODEL_PATTERN.test(model);

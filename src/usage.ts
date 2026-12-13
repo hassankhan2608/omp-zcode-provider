@@ -193,8 +193,9 @@ function toLimit(
 async function fetchUsage(params: UsageFetchParams, ctx: UsageFetchContext): Promise<UsageReport | null> {
   const jwt = params.credential.accessToken?.trim() || params.credential.apiKey?.trim();
   const accountId = params.credential.accountId?.trim();
-  const cacheKey = accountId ?? params.accountKey ?? ZCODE_PROVIDER_ID;
-  const cached = lastGood.get(cacheKey);
+  const key = params.accountKey?.trim() || accountId;
+  const cacheKey = key ? JSON.stringify([params.credential.orgId, accountId, key]) : undefined;
+  const cached = cacheKey ? lastGood.get(cacheKey) : undefined;
 
   if (!jwt) return staleOr(cached, "No ZCode Start Plan credential stored for this account.");
 
@@ -223,23 +224,28 @@ async function fetchUsage(params: UsageFetchParams, ctx: UsageFetchContext): Pro
       if (response.status === 401 || response.status === 403) {
         throw new ProviderHttpError(`ZCode balance endpoint returned ${response.status}`, response.status);
       }
+      if (response.status === 429) ctx.onRateLimit?.(response.headers.get("retry-after"));
       ctx.logger?.warn("zcode balance request failed", { status: response.status });
       return staleOr(cached, `ZCode balance request failed with HTTP ${response.status}.`);
     }
     envelope = (await response.json()) as RawBalanceEnvelope;
   } catch (error) {
-    if (error instanceof ProviderHttpError) throw error;
+    if (error instanceof ProviderHttpError || params.signal?.aborted) throw error;
     ctx.logger?.warn("zcode balance request threw", { error: String(error) });
     return staleOr(cached, "ZCode balance request could not be completed.");
   }
 
-  if (num(envelope.code) !== 0) {
-    return staleOr(cached, `ZCode balance rejected the request: ${text(envelope.msg) ?? "unknown error"}.`);
+  if (num(envelope?.code) !== 0) {
+    return staleOr(cached, `ZCode balance rejected the request: ${text(envelope?.msg) ?? "unknown error"}.`);
   }
 
   const plans = envelope.data?.plans ?? [];
+  const balances = envelope.data?.balances ?? [];
+  if (!Array.isArray(plans) || !Array.isArray(balances) || plans.some(plan => !plan) || balances.some(balance => !balance)) {
+    return staleOr(cached, "ZCode returned invalid Start Plan balances.");
+  }
   const limits: UsageLimit[] = [];
-  for (const balance of envelope.data?.balances ?? []) {
+  for (const balance of balances) {
     const limit = toLimit(balance, accountId, plans);
     if (limit) limits.push(limit);
   }
@@ -269,7 +275,7 @@ async function fetchUsage(params: UsageFetchParams, ctx: UsageFetchContext): Pro
     },
     ...(activePlans.length > 0 ? { notes: [`Plans: ${activePlans.join(", ")}`] } : {}),
   };
-  lastGood.set(cacheKey, report);
+  if (cacheKey) lastGood.set(cacheKey, report);
   return report;
 }
 
